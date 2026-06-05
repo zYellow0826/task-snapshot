@@ -1,30 +1,36 @@
 # task-snapshot
 
-> Claude Code Skill — 跑大型任务时强制把中间过程下沉到 subagent，主 agent 只保留「任务开始」「任务结束」两个快照，防止开发机 OOM 卡死/重启。
+> A [Claude Code](https://docs.claude.com/claude-code) skill that forces the main agent to dispatch heavy work to subagents and keep only **start / end snapshots** in its own context — preventing OOM crashes during large refactors.
 
-## 这是什么
+[简体中文](./README.zh-CN.md) · English
 
-一个 [Claude Code](https://docs.claude.com/claude-code) 的 **Skill**。
+---
 
-跑大重构 / 批量迁移 / 全仓库扫描的时候，主 agent 会把每一次 `Read`、`Grep`、`Bash` 输出、每一步思考都堆在 context 里。token 越堆越多，编辑器进程和模型上下文同时膨胀——大型项目里轻则卡顿，重则把开发机内存吃光、IDE / 系统重启。
+## Background — three crashes
 
-这个 skill 的约束很简单：
+I was running a large refactor across a sizable codebase with Claude Code. Three times during that session, my machine locked up hard and rebooted itself.
 
-> **主 agent 是导演，不是演员。导演只记「开机 / 杀青」，戏交给演员（subagent）演完自己消化。**
+The cause wasn't Claude misbehaving — it was Claude being **too thorough**. The main agent was diligently keeping everything in context: every file it `Read`, every `Grep` hit, every diff, every step. Token after token piled up inside both the editor process and the model's context. On a big project that means RAM goes to the moon, the IDE freezes, and eventually the OS taps out.
 
-具体来说：
+After the third reboot I told Claude, in roughly these words:
 
-- 触发后，主 agent **立刻**把脏活派给一个或多个 subagent
-- subagent 在隔离 context 里读文件、改代码、跑测试，过程对主 agent 不可见
-- subagent 只回结构化摘要，禁止回灌完整 diff / 源码 / 流水账
-- 主 agent 在任务开始 / 结束各打一个 **真实时间戳 + git short hash**，作为审计 / 回滚锚点
-- 即便所有过程都被丢弃，用户也能凭起止 hash 用 `git log <start>..<end>` 和 `git diff <start>..<end>` 精确还原
+> *"Why are you crashing my machine three times to run one task? You don't need to keep the whole process. Just give the main agent a snapshot at the start and a snapshot at the end."*
 
-## 起因
+The performance difference was immediate. That sentence is the entire skill. This repo is just a formalization of it that you can drop into Claude Code so you don't have to remember to say it every time.
 
-作者用 Claude Code 跑大型项目重构，**电脑被跑重启 3 次**。这个 skill 是给主 agent 加的一条死规矩，避免再发生。
+## What this skill does
 
-## 安装
+> **The main agent is the director, not the actor. The director only logs "scene start" and "scene end" — the actors do the scene and digest it themselves.**
+
+When triggered:
+
+1. The main agent **immediately** spawns one or more subagents (via the `Agent` tool) for the heavy work.
+2. Subagents read files, edit code, run tests, and iterate **inside their own isolated context** — invisible to the main agent.
+3. Subagents return only a **structured summary** (≤200 words). No source dumps, no full diffs, no step-by-step narration.
+4. Before/after the dispatch, the main agent records a **real timestamp + a `git rev-parse --short HEAD`** as audit/rollback anchors.
+5. Even if every intermediate step is discarded, you can always reconstruct what changed via `git log <start>..<end>` and `git diff <start>..<end>`.
+
+## Install
 
 ```bash
 git clone https://github.com/zYellow0826/task-snapshot.git
@@ -32,58 +38,65 @@ mkdir -p ~/.claude/skills
 cp -r task-snapshot/task-snapshot ~/.claude/skills/
 ```
 
-或者直接把 `task-snapshot/SKILL.md` 拷到 `~/.claude/skills/task-snapshot/SKILL.md` 即可。
+Claude Code loads everything under `~/.claude/skills/` on startup.
 
-Claude Code 启动时会自动加载 `~/.claude/skills/` 下的所有 skill。
+The shipped `SKILL.md` is in Chinese. If you want the English version, rename:
 
-## 触发方式
-
-满足任一条件时自动触发：
-
-- 预计涉及 **>10 个文件** 的改动 / 检查
-- 预计要跑 **>5 次** Read/Grep/Bash 才能完成
-- 用户说「整个项目 / 全仓库 / 批量 / 大重构 / 迁移」这类词
-- 用户抱怨 **内存 / 卡 / 重启 / 性能 / 占用**
-
-也可以直接对 Claude 说 `用 task-snapshot 模式跑这个` 强制启用。
-
-## 工作流概览
-
-```
-┌─────────────────────────────────────────────────┐
-│ Step 1  主 agent: date + git rev-parse          │
-│         输出「任务开始」快照（≤15 行）             │
-└──────────────────────┬──────────────────────────┘
-                       │
-                       ▼
-┌─────────────────────────────────────────────────┐
-│ Step 2  Agent() 派发 N 个 subagent               │
-│         · 并行/串行执行                          │
-│         · 阶段性 git commit                      │
-│         · 只回结构化摘要（≤200 字）              │
-└──────────────────────┬──────────────────────────┘
-                       │
-                       ▼
-┌─────────────────────────────────────────────────┐
-│ Step 3  主 agent: date + git rev-parse          │
-│         输出「任务结束」快照（≤30 行）            │
-│         附带 git log/diff/reset 现成命令         │
-└─────────────────────────────────────────────────┘
+```bash
+cd ~/.claude/skills/task-snapshot
+mv SKILL.md SKILL.zh.md && mv SKILL.en.md SKILL.md
 ```
 
-## 严禁主 agent 做的事
+(Claude reads both languages fine — pick whichever you prefer reading/editing yourself.)
 
-- ❌ 用 `Read` 一次性读多个大文件来"先了解一下"
-- ❌ 用 `Grep` 大范围扫描后把上千行结果留在上下文里
-- ❌ 用 `TodoWrite` 写 20+ 条流水任务清单
-- ❌ 在每个 subagent 返回后复述"它做了什么、我同意，然后下一步…"
-- ❌ 跑长 `Bash` 并把完整输出留在上下文
+## How it triggers
 
-## 不适用的场景
+Auto-fires when **any** of these are true:
 
-- 单文件小改、问答、查一个符号 —— 直接做更快
-- 用户明确要求「你一步步给我看过程」 —— 遵从用户，但提醒一次内存代价
-- 步骤之间强依赖主 agent 推理的多轮判断任务
+- Likely to touch **>10 files**
+- Likely to require **>5 rounds** of `Read` / `Grep` / `Bash`
+- User says things like *"the whole project / the whole repo / batch / big refactor / migration"*
+- User complains about **memory / lag / reboots / performance / RAM usage**
+
+You can also force it with: *"use task-snapshot mode for this"*.
+
+## Workflow
+
+```
+┌──────────────────────────────────────────────────────┐
+│ Step 1  Main agent: date + git rev-parse             │
+│         Emits "TASK START" snapshot (≤15 lines)      │
+└──────────────────────┬───────────────────────────────┘
+                       │
+                       ▼
+┌──────────────────────────────────────────────────────┐
+│ Step 2  Agent() dispatches N subagents               │
+│         · parallel / sequential                       │
+│         · periodic git commits                        │
+│         · return structured summary only (≤200 words)│
+└──────────────────────┬───────────────────────────────┘
+                       │
+                       ▼
+┌──────────────────────────────────────────────────────┐
+│ Step 3  Main agent: date + git rev-parse             │
+│         Emits "TASK END" snapshot (≤30 lines)        │
+│         Includes ready-to-run git log/diff/reset cmds│
+└──────────────────────────────────────────────────────┘
+```
+
+## What the main agent is forbidden to do
+
+- ❌ Use `Read` to slurp many large files "just to get a feel"
+- ❌ Use `Grep` across the repo and keep thousands of lines in context
+- ❌ Use `TodoWrite` with 20+ items spelling out every step
+- ❌ Recap "what subagent X did, I agree, now let's…" after every return
+- ❌ Run long `Bash` (full build, full test suite) and keep the output in context
+
+## When **not** to use this
+
+- Single-file edits, Q&A, looking up one symbol — direct is faster; subagents are pure overhead.
+- The user explicitly asks "walk me through every step" — comply, but mention the memory cost once.
+- Multi-turn tasks that depend tightly on the main agent's reasoning between steps. (You can still offload reads / searches / verification.)
 
 ## License
 
